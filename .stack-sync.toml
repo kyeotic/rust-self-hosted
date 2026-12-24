@@ -1,0 +1,5 @@
+# Deploy the homelab stack from this repo: `just deploy` (image + `just redeploy`, which runs stack-sync).
+# Connection settings (SSH mode, host_dir) come from ~/.stack-sync.toml.
+[stacks.myapp]
+compose_file = "infra/compose.yaml"
+env_file = "infra/stack.env"

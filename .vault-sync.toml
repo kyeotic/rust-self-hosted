@@ -1,0 +1,9 @@
+# Keeps the admin .env in Bitwarden Secrets Manager: `vault-sync sync` pulls it, `vault-sync push`
+# uploads it after an edit.
+#
+# The id is a placeholder on purpose. It isn't a UUID, so Bitwarden's CLI refuses it and nothing can
+# be pulled from or pushed to another app's secret. Create a secret for this app and put its id
+# here; never copy another repo's.
+[secrets.myapp]
+id = "REPLACE-WITH-THIS-APPS-BITWARDEN-SECRET-ID"
+path = ".env"

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Bring the local database (target/local/myapp.db, what `just dev` runs on) up to production:
+# replace it with a copy of production's current database.
+#
+# Over SSH to the Docker host (the stack-sync target in ~/.stack-sync.toml): the host's sqlite3
+# takes a consistent copy of the live file with `VACUUM INTO` (a read transaction, so it never
+# blocks the server), streams it back and deletes it. It runs read-only and as the
+# server's uid (65532), so any -shm file SQLite touches stays the server's. Nothing goes back.
+# The previous local database is kept as myapp.db.bak.
+#
+# Needs SSH to the host (the LAN). The copy holds production's data; it stays under target/
+# (gitignored).
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dest="${root}/target/local"
+live_db="/mnt/app_config/myapp/myapp.db"   # /data/myapp.db in infra/compose.yaml
+uid=65532                                    # the image's nonroot user, owner of the file
+
+cfg="${HOME}/.stack-sync.toml"
+host="$(sed -nE 's/^host *= *"([^"]+)".*/\1/p' "${cfg}" 2>/dev/null | head -1)"
+user="$(sed -nE 's/^ssh_user *= *"([^"]+)".*/\1/p' "${cfg}" 2>/dev/null | head -1)"
+[[ -n "${host}" ]] || { echo "no host in ${cfg}" >&2; exit 1; }
+target="${user:+${user}@}${host}"
+
+# Only this checkout's `just dev` runs on this database; another checkout's has its own.
+if "${root}/scripts/dev-here"; then
+  echo "this checkout's local server is running (just dev): stop it first" >&2
+  exit 1
+fi
+
+mkdir -p "${dest}"
+tmp="${dest}/.sync.db"
+rm -f "${tmp}"
+# One session: copy into a temp dir on the host, stream it to stdout, always remove the temp dir.
+# shellcheck disable=SC2016  # expanded on the host
+ssh -o BatchMode=yes "${target}" bash -s -- "${live_db}" "${uid}" > "${tmp}" <<'REMOTE'
+set -euo pipefail
+db="$1" uid="$2"
+[[ -f "${db}" ]] || { echo "${db} is missing on the host" >&2; exit 1; }
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+chown "${uid}:${uid}" "${work}"
+setpriv --reuid="${uid}" --regid="${uid}" --clear-groups \
+  sqlite3 -readonly -cmd '.timeout 10000' "${db}" "VACUUM INTO '${work}/copy.db'"
+cat "${work}/copy.db"
+REMOTE
+
+# Check the copy before it replaces anything.
+check="$(python3 -I -c 'import sqlite3, sys; c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True); print(c.execute("PRAGMA quick_check").fetchone()[0])' "${tmp}")" \
+  || { rm -f "${tmp}"; echo "the copy isn't a readable database" >&2; exit 1; }
+if [[ "${check}" != ok ]]; then
+  rm -f "${tmp}"
+  echo "the copy failed its integrity check: ${check}" >&2
+  exit 1
+fi
+
+# Replace the local database only once the copy succeeded. Keep the previous one (folding in
+# its WAL, so the backup is a single file).
+if [[ -f "${dest}/myapp.db" ]]; then
+  rm -f "${dest}/myapp.db.bak"
+  python3 -I -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("VACUUM INTO ?", (sys.argv[2],))' \
+    "${dest}/myapp.db" "${dest}/myapp.db.bak"
+  echo "previous local database kept as ${dest}/myapp.db.bak"
+fi
+rm -f "${dest}/myapp.db" "${dest}/myapp.db-wal" "${dest}/myapp.db-shm"
+mv "${tmp}" "${dest}/myapp.db"
+echo "${dest}/myapp.db: copied from ${host}:${live_db} ($(du -h "${dest}/myapp.db" | cut -f1))"

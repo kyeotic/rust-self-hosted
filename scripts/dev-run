@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Run myapp locally on http://127.0.0.1:18080, against the local database target/local/myapp.db:
+# empty until you run `just prod-sync`, which replaces it with production's data.
+#
+# Unlike production:
+#   - AUTH_MODE=none (loopback only): no login, you act as the database's first user.
+#   - The internal API listens on loopback (127.0.0.1:18081, `scripts/api dev`), in plain HTTP,
+#     with .env's INTERNAL_API_KEY; without one it's off.
+#
+# The server gets an allowlisted environment (env -i), never your shell's: direnv may export this
+# repo's whole .env whenever you're here. Read what your
+# app needs from .env below, and pass it by name.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bind="127.0.0.1:18080"
+internal_bind="127.0.0.1:18081"
+db="${root}/target/local/myapp.db"
+
+if [[ -f "${root}/.env" ]]; then
+  set -o allexport
+  # shellcheck disable=SC1091
+  source "${root}/.env"
+  set +o allexport
+fi
+
+if (exec 3<>"/dev/tcp/${bind%:*}/${bind##*:}") 2>/dev/null; then
+  echo "something already listens on ${bind} (\`just dev-status\` lists this repo's servers)" >&2
+  exit 1
+fi
+
+cargo build -q -p myapp-server --manifest-path "${root}/Cargo.toml"
+bin="${root}/target/debug/myapp"
+mkdir -p "$(dirname "${db}")"
+
+args=()
+if [[ -f "${root}/crates/ui/dist/index.html" ]]; then
+  args+=(UI_DIR="${root}/crates/ui/dist")
+else
+  echo "note: no UI build in crates/ui/dist (just ui), so only the API is served" >&2
+fi
+if [[ -n "${INTERNAL_API_KEY:-}" ]]; then
+  args+=(INTERNAL_BIND="${internal_bind}" INTERNAL_API_KEY="${INTERNAL_API_KEY}")
+  echo "internal API: http://${internal_bind} (scripts/api dev)"
+else
+  echo "note: no INTERNAL_API_KEY in .env (just secrets .env), so the internal API is off" >&2
+fi
+echo "database: ${db}"
+echo "open http://${bind} (Ctrl-C or \`just stop\` stops it)"
+exec env -i \
+  PATH="/usr/bin:/bin" HOME="${HOME}" \
+  BIND="${bind}" AUTH_MODE=none \
+  DATABASE_PATH="${db}" \
+  RUST_LOG="${RUST_LOG:-info}" LOG_FORMAT=text \
+  "${args[@]}" \
+  "${bin}" serve

@@ -1,0 +1,45 @@
+#!/usr/bin/env perl
+# Trunk post_build hook: give wasm-bindgen's snippets (`js/*.js`, in
+# `snippets/myapp-ui-<crate id>/`) a path that changes with their contents. Trunk names the main
+# .js and .wasm by the wasm's hash but keeps the snippet path for good, and index.html pins each
+# file by SHA-384: a stale copy of a snippet (any cache's) next to a new index.html failed the
+# integrity check, so the app never started (a blank page, black in dark mode).
+#
+# The snippets' hash goes on their directory and on the main .js (which imports them, so its
+# text changes with it; a change to the snippets alone doesn't change the wasm), and the main
+# .js's integrity is pinned again. Unchanged snippets keep their path.
+use strict;
+use warnings;
+use Digest::SHA qw(sha256_hex sha384);
+use MIME::Base64 qw(encode_base64);
+
+my $dir = $ENV{TRUNK_STAGING_DIR} or die "TRUNK_STAGING_DIR isn't set\n";
+chdir $dir or die "$dir: $!\n";
+exit 0 unless -d 'snippets';
+
+sub slurp { local $/; open my $f, '<:raw', $_[0] or die "$_[0]: $!\n"; <$f> }
+sub spew { open my $f, '>:raw', $_[0] or die "$_[0]: $!\n"; print $f $_[1]; close $f or die "$_[0]: $!\n" }
+sub files { my @out; for (sort glob "$_[0]/*") { push @out, -d $_ ? files($_) : $_ } @out }
+
+my @dirs = grep { -d } glob 'snippets/*';
+my $hash = sha256_hex(map { $_, slurp($_) } map { files($_) } @dirs);
+$hash = substr $hash, 0, 16;
+
+my $html = slurp('index.html');
+my ($main) = $html =~ m{import init, \* as bindings from '/([^']+\.js)'} or die "no main .js in index.html\n";
+my $js = slurp($main);
+for my $d (@dirs) {
+  my $new = "$d-$hash";
+  rename $d, $new or die "$d: $!\n";
+  $html =~ s{/\Q$d/\E}{/$new/}g;
+  # Only the `import … from` paths: the import object's keys stay, the wasm asks for those.
+  $js =~ s{(\bfrom\s*["']\./)\Q$d/\E}{$1$new/}g;
+}
+(my $named = $main) =~ s{\.js$}{-$hash.js};
+unlink $main or die "$main: $!\n";
+spew($named, $js);
+my $sri = 'sha384-' . encode_base64(sha384($js), '');
+$html =~ s{/\Q$main\E}{/$named}g;
+$html =~ s{(href="/\Q$named\E"[^>]*integrity=")[^"]*}{$1$sri}
+  or die "no integrity for $named in index.html\n";
+spew('index.html', $html);

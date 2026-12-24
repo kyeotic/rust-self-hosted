@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Call myapp's internal API: the same /api the UI uses, on the LAN-only port, as the
+# owner, authorized by INTERNAL_API_KEY.
+#
+#   scripts/api prod|dev METHOD PATH [JSON-FILE|-]
+#
+#   scripts/api dev GET /api/me
+#   scripts/api prod POST /api/things thing.json
+#   echo '{"name":"x"}' | scripts/api prod POST /api/things -
+#
+# The target is required (never a default), so a write to production is always explicit.
+#   prod  https://192.168.0.20:8082 (the homelab stack), its key pinned: the pin is
+#         derived from .env's INTERNAL_TLS_KEY (needs OpenSSL 1.1.1+ for Ed25519)
+#   dev   http://127.0.0.1:18081   (`just dev`, the local database)
+#         (APP_DEV_API overrides it, e.g. for a second local server)
+# The key comes from the environment (direnv exports .env), else from .env; it is never printed
+# and never on a command line (curl reads the header from a file descriptor). Mutating calls
+# carry the CSRF header like the UI's. Prints the JSON response; exits non-zero on HTTP >= 400.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+usage() {
+  echo "usage: scripts/api prod|dev METHOD PATH [JSON-FILE|-]" >&2
+  exit 2
+}
+(( $# >= 3 && $# <= 4 )) || usage
+case "$1" in
+  prod) base="https://192.168.0.20:8082" ;;
+  dev) base="${APP_DEV_API:-http://127.0.0.1:18081}" ;;
+  *) usage ;;
+esac
+method="${2^^}"
+path="$3"
+body="${4:-}"
+[[ "${method}" =~ ^(GET|POST|PUT|PATCH|DELETE)$ ]] || usage
+[[ "${path}" == /* ]] || { echo "PATH must start with / (e.g. /api/me)" >&2; exit 2; }
+if [[ -n "${body}" && "${body}" != - && ! -f "${body}" ]]; then
+  echo "no such file: ${body}" >&2
+  exit 2
+fi
+
+# One name from the environment, else from .env, read in a subshell (nothing else from .env
+# leaks into this process).
+from_env() {
+  local v="${!1:-}"
+  if [[ -z "${v}" && -f "${root}/.env" ]]; then
+    v="$(set -a; source "${root}/.env" >/dev/null 2>&1; printf '%s' "${!1:-}")"
+  fi
+  if [[ -z "${v}" ]]; then
+    echo "no $1 in the environment or .env (just secrets .env)" >&2
+    exit 1
+  fi
+  printf '%s' "${v}"
+}
+key="$(from_env INTERNAL_API_KEY)"
+
+args=(-sS --fail-with-body -X "${method}" -H "X-Requested-With: myapp-ui")
+if [[ "${base}" == https://* ]]; then
+  # A self-signed certificate: curl checks the server's public key against the pin instead of a
+  # CA (it still checks the pin with -k). The pin is the SHA-256 of the Ed25519 public key's
+  # SPKI, from the seed in INTERNAL_TLS_KEY wrapped as PKCS #8 (RFC 8410).
+  tls_key="$(from_env INTERNAL_TLS_KEY)"
+  [[ "${tls_key}" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "INTERNAL_TLS_KEY must be 64 hex characters" >&2; exit 1; }
+  # Hex to bytes with printf's \xHH escapes (a builtin, so the key is never on a command line).
+  # shellcheck disable=SC2059
+  pin="$(printf "$(sed 's/../\\x&/g' <<<"302e020100300506032b657004220420${tls_key}")" \
+    | openssl pkey -inform DER -pubout -outform DER | openssl dgst -sha256 -binary | base64)" || {
+    echo "can't derive the internal API's pin from INTERNAL_TLS_KEY (needs openssl with Ed25519)" >&2
+    exit 1
+  }
+  args+=(-k --pinnedpubkey "sha256//${pin}")
+fi
+if [[ -n "${body}" ]]; then
+  args+=(-H "Content-Type: application/json" --data-binary "@${body}")
+fi
+rc=0
+curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "${key}") "${base}${path}" || rc=$?
+echo
+exit "${rc}"

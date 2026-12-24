@@ -1,0 +1,9 @@
+[package]
+name = "myapp-api"
+description = "JSON types shared by the server's API and the UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true

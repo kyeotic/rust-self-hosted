@@ -1,0 +1,38 @@
+[package]
+name = "myapp-server"
+description = "The server: HTTP API, login, SQLite and the built UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "myapp"
+path = "src/main.rs"
+
+[dependencies]
+myapp-api.workspace = true
+myapp-crypto.workspace = true
+myapp-sql.workspace = true
+tower-http = { version = "0.6", features = ["fs", "trace", "compression-gzip"] }
+tokio.workspace = true
+tokio-rustls.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+axum.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ulid.workspace = true
+getrandom = "0.3"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+base64 = "0.22"
+sha2 = "0.10"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+ed25519-dalek = "2"
+tower = { version = "0.5", features = ["util"] }

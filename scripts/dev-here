@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Exits 0 when the server on :18080 is this checkout's `just dev` (its binary is under this
+# checkout's target/), 1 when nothing is there or it's another checkout's. Each checkout's
+# `just dev` runs on its own target/local/myapp.db. A server whose binary can't be told
+# counts as this checkout's, so prod-sync stays safe.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+curl -s -o /dev/null --max-time 1 http://127.0.0.1:18080/healthz || exit 1
+pid="$(ss -ltnpH 'sport = :18080' 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)"
+exe="$(readlink "/proc/${pid:-0}/exe" 2>/dev/null || true)"
+[[ -z "${exe}" || "${exe}" == "${root}"/target/* ]] && exit 0
+echo "the server on :18080 is another checkout's (${exe}): leaving it alone" >&2
+exit 1

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# A named backup of production's database, kept until deleted by hand: scripts/prod-backup NAME
+# (`just prod-backup NAME`). For before a change that's hard to undo; restore it as
+# docs/deployment.md says ("Restore a named backup").
+#
+# Over SSH to the Docker host (as scripts/prod-sync does): the host's sqlite3 takes a consistent
+# copy of the live file with `VACUUM INTO` (a read transaction: it never blocks the
+# server), read-only and as the server's uid, into /mnt/app_config/myapp/named/NAME.db
+# (/data/named in the container, under /tank/apps, so restic keeps it too). The copy is checked
+# there, then a second copy comes back to target/local/backups/NAME.db (owner-only, gitignored).
+# Refuses a NAME already used.
+set -euo pipefail
+
+name="${1:-}"
+[[ "${name}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] \
+  || { echo "usage: scripts/prod-backup NAME (lowercase letters, digits, . _ -)" >&2; exit 2; }
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dest="${root}/target/local/backups"
+live_db="/mnt/app_config/myapp/myapp.db"   # /data/myapp.db in infra/compose.yaml
+named_dir="/mnt/app_config/myapp/named"     # /data/named
+uid=65532                                    # the image's nonroot user, owner of the data
+
+cfg="${HOME}/.stack-sync.toml"
+host="$(sed -nE 's/^host *= *"([^"]+)".*/\1/p' "${cfg}" 2>/dev/null | head -1)"
+user="$(sed -nE 's/^ssh_user *= *"([^"]+)".*/\1/p' "${cfg}" 2>/dev/null | head -1)"
+[[ -n "${host}" ]] || { echo "no host in ${cfg}" >&2; exit 1; }
+target="${user:+${user}@}${host}"
+
+[[ -e "${dest}/${name}.db" ]] && { echo "${dest}/${name}.db exists: pick another name" >&2; exit 1; }
+mkdir -p "${dest}"
+chmod 700 "${dest}"
+
+echo "backing up ${host}:${live_db} as ${named_dir}/${name}.db…"
+# shellcheck disable=SC2016  # expanded on the host
+ssh -o BatchMode=yes "${target}" bash -s -- "${live_db}" "${named_dir}" "${name}" "${uid}" <<'REMOTE'
+set -euo pipefail
+db="$1" dir="$2" name="$3" uid="$4"
+out="${dir}/${name}.db"
+[[ -f "${db}" ]] || { echo "${db} is missing on the host" >&2; exit 1; }
+[[ -e "${out}" ]] && { echo "${out} exists on the host: pick another name" >&2; exit 1; }
+mkdir -p "${dir}"
+chown "${uid}:${uid}" "${dir}"
+tmp="${dir}/.${name}.partial"
+rm -f "${tmp}"
+trap 'rm -f "${tmp}"' EXIT
+as_server() { setpriv --reuid="${uid}" --regid="${uid}" --clear-groups "$@"; }
+as_server sqlite3 -readonly -cmd '.timeout 10000' "${db}" "VACUUM INTO '${tmp}'"
+check="$(as_server sqlite3 -readonly "${tmp}" 'PRAGMA quick_check')"
+[[ "${check}" == ok ]] || { echo "the copy failed its integrity check: ${check}" >&2; exit 1; }
+mv "${tmp}" "${out}"
+echo "kept on the host: ${out} ($(du -h "${out}" | cut -f1))"
+REMOTE
+
+tmp="${dest}/.${name}.partial"
+trap 'rm -f "${tmp}"' EXIT
+(umask 077; ssh -o BatchMode=yes "${target}" cat "${named_dir}/${name}.db" > "${tmp}")
+check="$(python3 -I -c 'import sqlite3, sys; c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True); print(c.execute("PRAGMA quick_check").fetchone()[0])' "${tmp}")"
+[[ "${check}" == ok ]] || { echo "the local copy failed its integrity check: ${check}" >&2; exit 1; }
+mv "${tmp}" "${dest}/${name}.db"
+echo "and here: ${dest}/${name}.db"

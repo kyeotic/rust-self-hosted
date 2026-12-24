@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# The app's infrastructure, and the stack's env file derived from it.
+#
+#   infra/deploy plan            terraform plan
+#   infra/deploy apply           terraform apply, then `env`
+#   infra/deploy env [file]      (re)write the stack's env file, default infra/stack.env
+#
+# Inputs: this repo's admin .env (Terraform inputs and the app's own secrets), the Cloudflare token
+# from your shell (~/.vault-env, sourced by ~/.zshrc), and an AWS session (`aws-login`) for the
+# Terraform state. The stack's env file is *derived*: it is
+# rebuilt from the Terraform outputs plus a few values copied from .env, so it needs no backup
+# of its own and should not be edited by hand. It holds only what the stack needs (stack-sync
+# copies it whole to the Docker host): an allowlist of names, below. Values are written with
+# `myapp secrets put` and never printed.
+set -euo pipefail
+
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "${dir}/.." && pwd)"
+cmd="${1:-}"
+out="${2:-${dir}/stack.env}"
+case "${cmd}" in
+  plan | apply | env) ;;
+  *) echo "usage: infra/deploy plan | apply | env [stack env file]" >&2; exit 2 ;;
+esac
+# Unrenamed, this would write to the Terraform state every copy of the template starts with.
+if grep -q '"my''app"' "${dir}/main.tf"; then
+  echo "this is still the template: run \`just init NAME\` first" >&2
+  exit 1
+fi
+# -ef compares device and inode (through symlinks), so there is no path resolution to fail
+# (macOS's realpath has no -m), and a path that doesn't exist yet can't be the existing .env.
+[[ -f "${root}/.env" ]] || { echo "${root}/.env is missing" >&2; exit 1; }
+if [[ "${out}" -ef "${root}/.env" ]]; then
+  echo "the stack's env file must not be the admin .env" >&2
+  exit 2
+fi
+command -v terraform >/dev/null || { echo "terraform is not installed (tfswitch)" >&2; exit 1; }
+aws sts get-caller-identity >/dev/null 2>&1 || { echo "no AWS session: run aws-login" >&2; exit 1; }
+
+load_env() {
+  set -o allexport
+  # shellcheck disable=SC1091
+  source "${root}/.env"
+  set +o allexport
+}
+load_env
+
+require() {
+  local missing=()
+  for v in "$@"; do [[ -n "${!v:-}" ]] || missing+=("${v}"); done
+  if (( ${#missing[@]} )); then
+    echo "missing: ${missing[*]} (CLOUDFLARE_* come from ~/.vault-env via ~/.zshrc, the rest from .env; see docs/deployment.md)" >&2
+    exit 1
+  fi
+}
+
+terraform -chdir="${dir}" init -input=false >/dev/null
+
+if [[ "${cmd}" != env ]]; then
+  require CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TF_VAR_access_allowed_emails
+  export TF_VAR_cloudflare_account_id="${CLOUDFLARE_ACCOUNT_ID}"
+  if [[ "${cmd}" == plan ]]; then
+    exec terraform -chdir="${dir}" plan
+  fi
+  terraform -chdir="${dir}" apply
+fi
+
+# ---- the stack's env file ---------------------------------------------------------------
+# Allowlist: the file holds exactly these names and nothing else, each from one source.
+# It must match the variables infra/compose.yaml uses (checked below), so adding one to the
+# compose file means adding it here, on purpose.
+from_terraform=(               # NAME=terraform output
+  TUNNEL_TOKEN=tunnel_token
+  OIDC_ISSUER=oidc_issuer
+  OIDC_CLIENT_ID=oidc_client_id
+  AUTH_ALLOWED_EMAILS=auth_allowed_emails
+  PUBLIC_URL=public_url
+  ACCESS_TEAM_DOMAIN=access_team_domain
+  ACCESS_AUD=access_aud
+)
+from_litestream=(              # the same, but only with TF_VAR_litestream=true
+  LITESTREAM_BUCKET=litestream_bucket
+  LITESTREAM_ACCESS_KEY_ID=litestream_access_key_id
+  LITESTREAM_SECRET_ACCESS_KEY=litestream_secret_access_key
+)
+from_env=(SESSION_KEY INTERNAL_API_KEY INTERNAL_TLS_KEY)   # copied from the admin .env
+# Settings that aren't secret (INTERNAL_BIND) are written in infra/compose.yaml itself.
+
+allowed="$(printf '%s\n' "${from_terraform[@]%%=*}" "${from_litestream[@]%%=*}" "${from_env[@]}" | sort)"
+# ${NAME} but not the escaped $${NAME}, plus the secrets' `environment: NAME`; grep -E
+# and sed, since macOS's grep has no -P.
+used="$( {
+  grep -oE '\$+\{[A-Z_][A-Z0-9_]*' "${dir}/compose.yaml" | sed -n 's/^\$[{]//p'
+  grep -oE '\{ environment: [A-Z_][A-Z0-9_]* \}' "${dir}/compose.yaml" | sed 's/^{ environment: //; s/ }$//'
+} | sort -u)"
+if [[ "${allowed}" != "${used}" ]]; then
+  echo "the allowlist in infra/deploy doesn't match the variables infra/compose.yaml uses:" >&2
+  diff <(echo "${allowed}") <(echo "${used}") | grep '^[<>]' | sed 's/^</  only in the allowlist:/; s/^>/  only in compose.yaml:/' >&2
+  exit 1
+fi
+
+cargo build -q -p myapp-server --manifest-path "${root}/Cargo.toml"
+bin="${root}/target/debug/myapp"
+
+# The app's own secrets live in the admin .env (backed up with it by vault-sync), so the
+# stack's file can always be rebuilt. Deploying never makes one: `just secrets .env` does.
+load_env
+for v in "${from_env[@]}"; do
+  [[ -n "${!v:-}" ]] || { echo "missing ${v} in .env: run \`just secrets .env\` (then vault-sync push myapp)" >&2; exit 1; }
+done
+
+tmp="${out}.new"
+rm -f "${tmp}"
+put() { "${bin}" secrets put --env-file "${tmp}" "$1" >/dev/null; }
+# What Terraform last applied decides, not .env, so the sidecar never starts without its bucket.
+if [[ "$(terraform -chdir="${dir}" output -raw litestream)" == true ]]; then
+  from_terraform+=("${from_litestream[@]}")
+  printf litestream | put COMPOSE_PROFILES # starts the compose file's optional service
+fi
+for pair in "${from_terraform[@]}"; do
+  terraform -chdir="${dir}" output -raw "${pair#*=}" | put "${pair%%=*}"
+done
+for name in "${from_env[@]}"; do printf '%s' "${!name}" | put "${name}"; done
+mv "${tmp}" "${out}"
+echo "${out}: written ($(grep -c = "${out}") allowlisted names)."
+echo "Next: just deploy (builds and pushes the image, then redeploys the stack: it first checks that the image is in the registry and the host has the monitoring network)"

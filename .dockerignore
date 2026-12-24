@@ -1,0 +1,15 @@
+# The build context is the working tree (`just build`), so it's an allowlist: only what the image
+# is built from. Anything else (docs, infra, a running dev server's log) would change the
+# context and make the stages that copy it rebuild, and could leak secrets into it.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!migrations
+**/target
+crates/ui/dist
+**/*.env
+**/.env*
+**/*.db
+**/*.db-wal
+**/*.db-shm

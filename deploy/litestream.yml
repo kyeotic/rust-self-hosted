@@ -1,0 +1,26 @@
+# Litestream (0.5.x) sidecar config, off by default: continuous replication of the SQLite file to S3.
+# Runs next to the myapp container with the same /data volume:
+#   litestream/litestream:0.5.21 replicate   (config mounted at /etc/litestream.yml)
+#
+# Env (from the stack's env file; values come from `just infra-deploy`):
+#   LITESTREAM_ACCESS_KEY_ID / LITESTREAM_SECRET_ACCESS_KEY  read by Litestream itself
+#   LITESTREAM_BUCKET                                        the bucket from infra/litestream.tf
+# Unset variables expand to empty strings, so a missing bucket fails at startup.
+#
+# Restore: see docs/deployment.md#litestream.
+
+dbs:
+  - path: /data/myapp.db
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_BUCKET}
+      path: myapp
+      region: us-west-2
+      # Ship WAL changes every minute: at most about a minute of writes is lost.
+      sync-interval: 1m
+
+# A full snapshot daily, kept 30 days: restores (`litestream restore -timestamp …`) reach back
+# that far. Litestream deletes older files itself; the bucket's lifecycle rule is a backstop.
+snapshot:
+  interval: 24h
+  retention: 720h

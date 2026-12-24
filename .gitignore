@@ -22,3 +22,24 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Built UI
+crates/ui/dist/
+
+# Secrets, and the runtime env file infra/deploy writes
+.env
+*.env
+
+# Terraform working dir (infra/); the lock file is committed
+infra/.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+
+# Database copies
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+__pycache__/

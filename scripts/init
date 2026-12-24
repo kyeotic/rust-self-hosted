@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Turn a fresh copy of the template into your app: scripts/init NAME [INTERNAL_PORT] (`just init`).
+#
+# Renames the placeholder everywhere (crates, binary, database, image, Terraform state key,
+# hostname NAME.<root domain>, paths on the Docker host), sets the host port of the internal API,
+# then removes the template-only parts: this script, its just recipe and the
+# README section about it. Review the result with `git diff` before committing.
+set -euo pipefail
+
+old="my""app" # split, so renaming never touches this line
+name="${1:-}"
+port="${2:-8082}"
+if [[ ! "${name}" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ || ${#name} -gt 32 || "${name}" == *"${old}"* ]]; then
+  echo "usage: scripts/init NAME [INTERNAL_PORT] (NAME: lowercase letters, digits and dashes, 32 at most)" >&2
+  exit 2
+fi
+[[ "${port}" =~ ^[0-9]{4,5}$ ]] || { echo "INTERNAL_PORT must be a free port on the Docker host" >&2; exit 2; }
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+[[ -z "$(git status --porcelain)" ]] || { echo "commit or stash your changes first" >&2; exit 1; }
+grep -q "name = \"${old}-server\"" crates/server/Cargo.toml || { echo "already renamed" >&2; exit 1; }
+
+# Rust identifiers and cookie names can't hold a dash: `app_api` for `app-api`.
+ident="${name//-/_}"
+git grep -lz "${old}" -- ':!scripts/init' \
+  | xargs -0 perl -pi -e "s/${old}(?=_)/${ident}/g; s/${old}/${name}/g"
+perl -pi -e "s/\\b8082\\b/${port}/g" infra/compose.yaml scripts/api docs/deployment.md
+git grep -lz 'template:start' -- ':!scripts/init' \
+  | xargs -0 perl -0pi -e 's/[^\n]*template:start.*?template:end[^\n]*\n\n?//sg'
+
+cargo fmt --all # the new name can change the order of imports
+cargo metadata --format-version 1 >/dev/null # and Cargo.lock's
+rm scripts/init
+echo "renamed to ${name}. Next: \`git diff\`, \`just check\`, and put this app's own Bitwarden secret id in .vault-sync.toml."

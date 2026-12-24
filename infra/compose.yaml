@@ -1,0 +1,119 @@
+# The app's homelab stack, deployed from this repo: `just deploy` (stack-sync, SSH mode; the
+# connection is in ~/.stack-sync.toml). The env file is infra/stack.env, written by
+# `just infra-deploy` (never the admin .env: stack-sync copies the whole file to the host).
+#
+# Public at https://myapp.kye.dev through the tunnel, behind Cloudflare Access (8080 has no host
+# port). Host port 8082 is the internal API: the same /api for scripts on the LAN
+# (`scripts/api prod`), only with `Authorization: Bearer $INTERNAL_API_KEY`, over TLS with a
+# pinned self-signed certificate from INTERNAL_TLS_KEY; never tunneled. Each app on the host needs
+# its own port.
+# Data: /mnt/app_config/myapp on the Docker host (= /tank/apps/myapp, backed up by restic).
+services:
+  # The image runs as the distroless nonroot user; make the bind-mounted data dir its own.
+  init-data:
+    image: busybox:1.37
+    command: chown -R 65532:65532 /data
+    volumes:
+      - /mnt/app_config/myapp:/data
+    restart: "no"
+
+  myapp:
+    image: docker.local.kye.dev/myapp:latest   # `just image` pushes it
+    container_name: myapp
+    restart: unless-stopped
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    volumes:
+      - /mnt/app_config/myapp:/data   # myapp.db + backup/myapp.db (restic)
+    ports:
+      - "8082:8081"   # internal API, whole LAN, TLS only; the bearer key is the gate
+    environment:
+      INTERNAL_BIND: 0.0.0.0:8081
+      OIDC_ISSUER: ${OIDC_ISSUER:?err}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?err}
+      AUTH_ALLOWED_EMAILS: ${AUTH_ALLOWED_EMAILS:?err}
+      PUBLIC_URL: ${PUBLIC_URL:?err}
+      ACCESS_TEAM_DOMAIN: ${ACCESS_TEAM_DOMAIN:?err}
+      ACCESS_AUD: ${ACCESS_AUD:?err}
+    # Secrets are files in /run/secrets, not env vars, so `docker inspect` never shows
+    # them; myapp reads each into the env var of its name in upper case. Compose warns that uid
+    # and mode are Swarm-only, but it applies them to these copied-in secrets (checked).
+    secrets:
+      - { source: session_key, uid: "65532", mode: 0400 }
+      - { source: internal_api_key, uid: "65532", mode: 0400 }
+      - { source: internal_tls_key, uid: "65532", mode: 0400 }
+    networks:
+      - default      # the tunnel reaches http://myapp:8080 here
+      - monitoring   # Uptime Kuma checks http://myapp:8080/readyz (no port, no auth, no Access token)
+    logging:
+      driver: json-file
+      options: { max-size: "2m", max-file: "3" }
+
+  # Off by default: runs only with the `litestream` profile (docs/deployment.md, "Litestream").
+  litestream:
+    profiles: [litestream]
+    image: litestream/litestream:0.5.21
+    container_name: myapp-litestream
+    restart: unless-stopped
+    user: "65532:65532"
+    command: replicate
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    volumes:
+      - /mnt/app_config/myapp:/data
+    configs:
+      - source: litestream
+        target: /etc/litestream.yml
+    environment:
+      LITESTREAM_BUCKET: ${LITESTREAM_BUCKET:-}
+      LITESTREAM_ACCESS_KEY_ID: ${LITESTREAM_ACCESS_KEY_ID:-}
+      LITESTREAM_SECRET_ACCESS_KEY: ${LITESTREAM_SECRET_ACCESS_KEY:-}
+    logging:
+      driver: json-file
+      options: { max-size: "1m", max-file: "3" }
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: myapp-tunnel
+    restart: unless-stopped
+    command: tunnel run
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/tunnel_token
+    secrets:
+      - { source: tunnel_token, uid: "65532", mode: 0400 }
+    logging:
+      driver: json-file
+      options: { max-size: "1m", max-file: "3" }
+
+# Each from the env file variable of the same name. Compose copies the value into the container
+# as a file, so it isn't in the container's environment or `docker inspect`.
+secrets:
+  session_key: { environment: SESSION_KEY }
+  internal_api_key: { environment: INTERNAL_API_KEY }
+  internal_tls_key: { environment: INTERNAL_TLS_KEY }
+  tunnel_token: { environment: TUNNEL_TOKEN }
+
+networks:
+  monitoring:
+    external: true   # created by homelab's uptime-kuma stack; deploy that first
+
+# For the optional litestream service. Same content as deploy/litestream.yml (`just
+# drill-litestream` checks they match). stack-sync only
+# copies this file and the env file to the host, so the config is inlined. `$$` keeps Compose
+# from expanding the variable; Litestream expands it from its own environment.
+configs:
+  litestream:
+    content: |
+      dbs:
+        - path: /data/myapp.db
+          replica:
+            type: s3
+            bucket: $${LITESTREAM_BUCKET}
+            path: myapp
+            region: us-west-2
+            sync-interval: 1m
+      snapshot:
+        interval: 24h
+        retention: 720h

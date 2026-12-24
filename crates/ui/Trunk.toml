@@ -1,0 +1,13 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+# Snippets get a name that changes with their contents (see the script).
+[[hooks]]
+stage = "post_build"
+command = "perl"
+command_arguments = ["hooks/name-snippets"]
+
+# `trunk serve` proxies the API to a locally running `myapp serve` (BIND=127.0.0.1:18080).
+[[proxy]]
+backend = "http://127.0.0.1:18080/api/"

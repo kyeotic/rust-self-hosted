@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Stops what local development left running, in any checkout of this repo (the main one and every
+# `git worktree`): myapp servers built there (target/*/myapp: `just dev`, scratch and drill
+# servers), `trunk serve` (`just dev-ui`) and restore drills with their containers.
+#
+#   scripts/dev-stop            stop them (`just stop`)
+#   scripts/dev-stop --status   list them, stop nothing (`just dev-status`)
+#
+# Only this user's processes, matched by a path inside a checkout: never another project's, never
+# production's containers. Linux only (it reads /proc).
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${1:-}" in
+  "") mode=stop ;;
+  --status) mode=status ;;
+  *) echo "usage: scripts/dev-stop [--status]" >&2; exit 2 ;;
+esac
+
+mapfile -t trees < <(git -C "${root}" worktree list --porcelain | sed -n 's/^worktree //p')
+in_checkout() {
+  local t
+  for t in "${trees[@]}"; do [[ "$1" == "${t}" || "$1" == "${t}"/* ]] && return 0; done
+  return 1
+}
+
+pids=()
+found=0
+for d in /proc/[0-9]*; do
+  pid="${d#/proc/}"
+  [[ -O "${d}" && "${pid}" != "$$" && "${pid}" != "${BASHPID}" ]] || continue
+  exe="$(readlink "${d}/exe" 2>/dev/null || true)"
+  exe="${exe% (deleted)}" # rebuilt since it started
+  cwd="$(readlink "${d}/cwd" 2>/dev/null || true)"
+  cmd="$(tr '\0' ' ' 2>/dev/null <"${d}/cmdline" || true)"
+  if [[ "${exe}" == */target/*/myapp ]]; then
+    in_checkout "${exe}" || continue
+  elif [[ "${exe##*/}" == trunk && "${cmd}" == *"trunk serve"* ]] \
+    || [[ "${exe##*/}" == python* && "${cmd}" == *scripts/restore-drill.py* ]]; then
+    in_checkout "${cwd}" || continue
+  else
+    continue
+  fi
+  found=1
+  printf '%s %-8s up %-10s %s\n' "$([[ ${mode} == stop ]] && echo stopping || echo running)" \
+    "${pid}" "$(ps -o etime= -p "${pid}" | tr -d ' ')" "${cmd}"
+  pids+=("${pid}")
+done
+
+if [[ "${mode}" == stop && ${#pids[@]} -gt 0 ]]; then
+  kill -TERM "${pids[@]}" 2>/dev/null || true
+  for _ in {1..50}; do
+    alive=()
+    for pid in "${pids[@]}"; do kill -0 "${pid}" 2>/dev/null && alive+=("${pid}"); done
+    (( ${#alive[@]} )) || break
+    sleep 0.1
+  done
+  (( ${#alive[@]} == 0 )) || kill -KILL "${alive[@]}" 2>/dev/null || true
+fi
+
+# Containers named after a drill's pid, whose drill is gone.
+while read -r name; do
+  [[ "${name}" =~ ^myapp-restore-drill-([0-9]+)$ ]] || continue
+  tr '\0' ' ' 2>/dev/null <"/proc/${BASH_REMATCH[1]}/cmdline" | grep -q restore-drill.py && continue
+  found=1
+  if [[ "${mode}" == stop ]]; then
+    echo "removing drill container ${name}"
+    docker rm -f "${name}" >/dev/null 2>&1 || true
+  else
+    echo "drill container ${name}, its drill is gone"
+  fi
+done < <(docker ps -a --format '{{.Names}}' 2>/dev/null || true)
+
+(( found )) || echo "nothing running"

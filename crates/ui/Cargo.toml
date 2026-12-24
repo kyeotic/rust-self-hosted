@@ -1,0 +1,15 @@
+[package]
+name = "myapp-ui"
+description = "The web UI: Leptos, rendered in the browser (CSR)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+myapp-api.workspace = true
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = "0.8"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+serde.workspace = true
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = ["RequestRedirect", "ResponseType"] }
