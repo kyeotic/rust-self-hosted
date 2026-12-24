@@ -165,4 +165,4 @@ adds an S3 bucket, an IAM user and a sidecar container.
 `docker compose run --rm --no-deps litestream restore -o /data/myapp.db /data/myapp.db`
 (add `-timestamp 2026-01-31T12:00:00Z` for a point in time).
 
-`just drill-litestream` tests it against a local folder. CI doesn't run it.
+`just drill-litestream` tests it against a local folder. `just check` doesn't run it.

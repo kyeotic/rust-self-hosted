@@ -10,7 +10,8 @@ they describe.
 
 ## Commands
 
-- `just check`: fmt, clippy with `-D warnings`, tests, wasm build. Run it before calling a change done.
+- `just check`: fmt, clippy with `-D warnings`, tests, wasm build. There is no CI, so run it before
+  calling a change done.
 - `just dev`: http://127.0.0.1:18080 on `target/local/myapp.db`. It rebuilds and restarts itself on
   changes, so never stop it, or tell the user to, to pick one up: they refresh the browser.
   `just dev-status` lists what's running. If the user's is running, use it. If you start one, do it in
