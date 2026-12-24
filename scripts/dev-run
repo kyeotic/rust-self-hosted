@@ -2,6 +2,9 @@
 # Run myapp locally on http://127.0.0.1:18080, against the local database target/local/myapp.db:
 # empty until you run `just prod-sync`, which replaces it with production's data.
 #
+# Rebuilds the UI and the server and restarts the server whenever their sources, the migrations or
+# .env change, until Ctrl-C or `just stop`. When a build fails, the last good one keeps running.
+#
 # Unlike production:
 #   - AUTH_MODE=none (loopback only): no login, you act as the database's first user.
 #   - The internal API listens on loopback (127.0.0.1:18081, `scripts/api dev`), in plain HTTP,
@@ -16,41 +19,84 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bind="127.0.0.1:18080"
 internal_bind="127.0.0.1:18081"
 db="${root}/target/local/myapp.db"
+bin="${root}/target/debug/myapp"
+cd "${root}" # dev-here and dev-stop find this script by its directory
 
-if [[ -f "${root}/.env" ]]; then
-  set -o allexport
-  # shellcheck disable=SC1091
-  source "${root}/.env"
-  set +o allexport
-fi
-
+# Before the build: a new UI under a server that's already running gives it a blank page.
 if (exec 3<>"/dev/tcp/${bind%:*}/${bind##*:}") 2>/dev/null; then
-  echo "something already listens on ${bind} (\`just dev-status\` lists this repo's servers)" >&2
+  echo "something already listens on ${bind}: if it's this checkout's \`just dev\`, leave it, it picks up changes itself (\`just dev-status\` lists this repo's servers)" >&2
   exit 1
 fi
 
-cargo build -q -p myapp-server --manifest-path "${root}/Cargo.toml"
-bin="${root}/target/debug/myapp"
-mkdir -p "$(dirname "${db}")"
+# The UI last: if the server doesn't build, the running one keeps the UI files it started with
+# (its CSP allows only that build's inline script).
+build() {
+  cargo build -q -p myapp-server && (cd crates/ui && trunk build)
+}
 
-args=()
-if [[ -f "${root}/crates/ui/dist/index.html" ]]; then
-  args+=(UI_DIR="${root}/crates/ui/dist")
-else
-  echo "note: no UI build in crates/ui/dist (just ui), so only the API is served" >&2
-fi
-if [[ -n "${INTERNAL_API_KEY:-}" ]]; then
-  args+=(INTERNAL_BIND="${internal_bind}" INTERNAL_API_KEY="${INTERNAL_API_KEY}")
-  echo "internal API: http://${internal_bind} (scripts/api dev)"
-else
-  echo "note: no INTERNAL_API_KEY in .env (just secrets .env), so the internal API is off" >&2
-fi
-echo "database: ${db}"
-echo "open http://${bind} (Ctrl-C or \`just stop\` stops it)"
-exec env -i \
-  PATH="/usr/bin:/bin" HOME="${HOME}" \
-  BIND="${bind}" AUTH_MODE=none \
-  DATABASE_PATH="${db}" \
-  RUST_LOG="${RUST_LOG:-info}" LOG_FORMAT=text \
-  "${args[@]}" \
-  "${bin}" serve
+# Becomes the server. Runs in a subshell, so .env never reaches the builds.
+serve() {
+  if [[ -f .env ]]; then
+    set -o allexport
+    # shellcheck disable=SC1091
+    source .env
+    set +o allexport
+  fi
+  local args=(UI_DIR="${root}/crates/ui/dist")
+  if [[ -n "${INTERNAL_API_KEY:-}" ]]; then
+    args+=(INTERNAL_BIND="${internal_bind}" INTERNAL_API_KEY="${INTERNAL_API_KEY}")
+    echo "internal API: http://${internal_bind} (scripts/api dev)"
+  else
+    echo "note: no INTERNAL_API_KEY in .env (just secrets .env), so the internal API is off" >&2
+  fi
+  echo "database: ${db}"
+  echo "open http://${bind} (Ctrl-C or \`just stop\` stops it)"
+  exec env -i \
+    PATH="/usr/bin:/bin" HOME="${HOME}" \
+    BIND="${bind}" AUTH_MODE=none \
+    DATABASE_PATH="${db}" \
+    RUST_LOG="${RUST_LOG:-info}" LOG_FORMAT=text \
+    "${args[@]}" \
+    "${bin}" serve
+}
+
+server=""
+stop() {
+  [[ -n "${server}" ]] || return 0
+  kill -TERM "${server}" 2>/dev/null || true
+  # An open request holds up a graceful stop.
+  for _ in {1..30}; do kill -0 "${server}" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "${server}" 2>/dev/null || true
+  wait "${server}" 2>/dev/null || true
+  server=""
+}
+trap stop EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The time of the last build's start: anything newer isn't in it. The first UI build would create
+# dist, which counts as a change of crates/ui.
+mkdir -p "$(dirname "${db}")" crates/ui/dist
+stamp="${root}/target/local/dev-stamp"
+touch "${stamp}"
+changed() {
+  local watch=(crates migrations Cargo.toml Cargo.lock)
+  [[ ! -f .env ]] || watch+=(.env)
+  [[ -n "$(find "${watch[@]}" -path crates/ui/dist -prune -o -newer "${stamp}" -print -quit)" ]]
+}
+
+build
+serve &
+server=$!
+while sleep 0.5; do
+  changed || continue
+  touch "${stamp}"
+  echo "changed: rebuilding"
+  if build; then
+    stop
+    serve &
+    server=$!
+  else
+    echo "the build failed: still running the last good one, until the next change" >&2
+  fi
+done

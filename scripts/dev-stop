@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Stops what local development left running, in any checkout of this repo (the main one and every
 # `git worktree`): myapp servers built there (target/*/myapp: `just dev`, scratch and drill
-# servers), `trunk serve` (`just dev-ui`) and restore drills with their containers.
+# servers), `just dev`'s rebuild loop, `trunk serve` (`just dev-ui`) and restore drills with their
+# containers.
 #
 #   scripts/dev-stop            stop them (`just stop`)
 #   scripts/dev-stop --status   list them, stop nothing (`just dev-status`)
@@ -35,7 +36,8 @@ for d in /proc/[0-9]*; do
   cmd="$(tr '\0' ' ' 2>/dev/null <"${d}/cmdline" || true)"
   if [[ "${exe}" == */target/*/myapp ]]; then
     in_checkout "${exe}" || continue
-  elif [[ "${exe##*/}" == trunk && "${cmd}" == *"trunk serve"* ]] \
+  elif [[ "${cmd}" =~ ^bash\ [^\ ]*scripts/dev-run\ $ ]] \
+    || [[ "${exe##*/}" == trunk && "${cmd}" == *"trunk serve"* ]] \
     || [[ "${exe##*/}" == python* && "${cmd}" == *scripts/restore-drill.py* ]]; then
     in_checkout "${cwd}" || continue
   else

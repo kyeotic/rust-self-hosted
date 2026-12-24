@@ -24,14 +24,14 @@ tools:
 ui:
     cd crates/ui && trunk build --release
 
-# Run locally on http://127.0.0.1:18080: local database, no login
+# Run locally on http://127.0.0.1:18080 (local database, no login), rebuilding and restarting on changes
 dev:
-    cd crates/ui && trunk build
     scripts/dev-run
 
-# UI with hot reload on http://127.0.0.1:8080, next to `just dev`
+# The UI on http://127.0.0.1:8080, next to `just dev`: the browser refreshes itself on changes
 dev-ui:
-    cd crates/ui && trunk serve
+    mkdir -p target/dev-ui
+    cd crates/ui && trunk serve --dist ../../target/dev-ui
 
 # List this repo's local servers, in any worktree
 dev-status:
