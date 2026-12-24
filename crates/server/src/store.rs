@@ -97,7 +97,7 @@ impl Database {
         self.exec(vec![
             Stmt::new(
                 "UPDATE users SET oidc_sub = ? WHERE id = \
-                 (SELECT id FROM users WHERE oidc_sub IS NULL ORDER BY created_at, id LIMIT 1) \
+                 (SELECT id FROM users WHERE oidc_sub IS NULL ORDER BY created_at, rowid LIMIT 1) \
                  AND NOT EXISTS (SELECT 1 FROM users WHERE oidc_sub = ?)",
                 params![sub, sub],
             ),
@@ -127,7 +127,7 @@ impl Database {
         .await?;
         let r = self
             .q1(Stmt::new(
-                "SELECT id FROM users ORDER BY created_at, id LIMIT 1",
+                "SELECT id FROM users ORDER BY created_at, rowid LIMIT 1",
                 vec![],
             ))
             .await?
